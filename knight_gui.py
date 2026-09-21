@@ -25,6 +25,7 @@ class App:
     def __init__(self, root):
         self.root = root
         self.god = False
+        self.limit_dmg = False
         self.running = False
         self.thread = None
         self.bot = None
@@ -59,22 +60,26 @@ class App:
         self.rounds = tk.StringVar(value="0")
         ttk.Entry(top, textvariable=self.rounds, width=7, font=FONT).grid(row=0, column=3, padx=(4, 14))
 
-        self.god_btn = tk.Button(top, text="无敌模式：关", width=15, font=FONT_B,
+        self.god_btn = tk.Button(top, text="无敌模式：关", width=13, font=FONT_B,
                                  bg="#e0e0e0", relief="raised", command=self.toggle_god)
-        self.god_btn.grid(row=0, column=4, padx=(0, 10))
+        self.god_btn.grid(row=0, column=4, padx=(0, 6))
+
+        self.limit_btn = tk.Button(top, text="限伤模式：关", width=13, font=FONT_B,
+                                   bg="#e0e0e0", relief="raised", command=self.toggle_limit)
+        self.limit_btn.grid(row=0, column=5, padx=(0, 10))
 
         self.start_btn = tk.Button(top, text="开始挂机", width=12, font=FONT_B,
                                    bg="#43a047", fg="white", command=self.start)
-        self.start_btn.grid(row=0, column=5, padx=(0, 8))
+        self.start_btn.grid(row=0, column=6, padx=(0, 8))
 
         self.stop_btn = tk.Button(top, text="停止", width=8, font=FONT_B,
                                   state="disabled", command=self.stop)
-        self.stop_btn.grid(row=0, column=6, padx=(0, 10))
+        self.stop_btn.grid(row=0, column=7, padx=(0, 10))
 
         ttk.Button(top, text="登录斗鱼", width=10, command=self.login)\
-            .grid(row=0, column=7, padx=(0, 6))
+            .grid(row=0, column=8, padx=(0, 6))
         ttk.Button(top, text="打开数据目录", width=12, command=self.open_dir)\
-            .grid(row=0, column=8)
+            .grid(row=0, column=9)
 
         # ---- 两局之间的随机等待（分钟）----
         ttk.Label(top, text="下一把随机间隔(分钟)", font=FONT)\
@@ -89,9 +94,9 @@ class App:
         ttk.Label(gap_box, text="分钟   （留空 / 0 = 立即开下一把）",
                   font=("Microsoft YaHei UI", 9), foreground="#666").pack(side="left", padx=(8, 0))
 
-        tips = ttk.Label(top, text="无敌=真实免伤+只主动打精英/Boss(其余时间专心吃经验)；关闭=常规躲避流",
+        tips = ttk.Label(top, text="无敌=真实免伤；限伤=每次受伤固定为总血量5%~10%、低于20%立刻回满（两者互斥，都会主动打精英/Boss）；都关=常规躲避流",
                          font=("Microsoft YaHei UI", 9), foreground="#666")
-        tips.grid(row=3, column=0, columnspan=9, sticky="w", pady=(6, 0))
+        tips.grid(row=3, column=0, columnspan=10, sticky="w", pady=(6, 0))
 
         self.status = tk.StringVar(value="状态：未运行")
         ttk.Label(self.root, textvariable=self.status, anchor="w", padding=(10, 4),
@@ -143,24 +148,51 @@ class App:
                 if "立即开下一把" in line:
                     self.last_hud = "立即开下一把"
                 if self.running:
-                    self.status.set("运行中 · %s | 无敌 %s"
-                                    % (self.last_hud or "启动中", "开" if self.god else "关"))
+                    self.status.set("运行中 · %s | %s"
+                                    % (self.last_hud or "启动中",
+                                       "无敌 开" if self.god else
+                                       ("限伤 开" if self.limit_dmg else "无敌/限伤 关")))
         except queue.Empty:
             pass
         self.root.after(150, self._pump)
 
     # ---------- 控制 ----------
+    def _sync_mode_buttons(self):
+        self.god_btn.config(text="无敌模式：开" if self.god else "无敌模式：关",
+                            bg="#e53935" if self.god else "#e0e0e0",
+                            fg="white" if self.god else "black")
+        self.limit_btn.config(text="限伤模式：开" if self.limit_dmg else "限伤模式：关",
+                              bg="#e53935" if self.limit_dmg else "#e0e0e0",
+                              fg="white" if self.limit_dmg else "black")
+
     def toggle_god(self):
         self.god = not self.god
-        if self.god:
-            self.god_btn.config(text="无敌模式：开", bg="#e53935", fg="white")
-            self._log("[系统] 无敌模式：开启（真实免伤；只主动打精英/Boss，其余时间吃经验）", "god")
-        else:
-            self.god_btn.config(text="无敌模式：关", bg="#e0e0e0", fg="black")
-            self._log("[系统] 无敌模式：关闭（常规躲避流）")
+        if self.god and self.limit_dmg:      # 互斥：无敌与限伤不能同时开
+            self.limit_dmg = False
+            self._log("[系统] 已自动关闭「限伤模式」（与无敌模式互斥）")
+        self._sync_mode_buttons()
+        self._log("[系统] 无敌模式：%s" % ("开启（真实免伤；只主动打精英/Boss，其余时间吃经验）"
+                                        if self.god else "关闭（常规躲避流）"),
+                  "god" if self.god else None)
         # 运行中：只改标志，由 bot 线程在下一个 tick 重新注入（Playwright 不可跨线程调用）
         if self.bot:
             self.bot.god = self.god
+            self.bot.limit_dmg = self.limit_dmg
+            self._log("[系统] 切换将在 1 秒内生效")
+
+    def toggle_limit(self):
+        self.limit_dmg = not self.limit_dmg
+        if self.limit_dmg and self.god:
+            self.god = False
+            self._log("[系统] 已自动关闭「无敌模式」（与限伤模式互斥）")
+        self._sync_mode_buttons()
+        self._log("[系统] 限伤模式：%s"
+                  % ("开启（每次受伤=总血量 5%~10%，低于 20% 立刻回满；只主动打精英/Boss）"
+                     if self.limit_dmg else "关闭（常规躲避流）"),
+                  "god" if self.limit_dmg else None)
+        if self.bot:
+            self.bot.god = self.god
+            self.bot.limit_dmg = self.limit_dmg
             self._log("[系统] 切换将在 1 秒内生效")
 
     def start(self):
@@ -203,14 +235,15 @@ class App:
                   % (rid, rounds or "不限", "开" if self.god else "关", gap_txt),
                   "god" if self.god else None)
         self.thread = threading.Thread(target=self._run,
-                                       args=(rid, rounds, gap_min, gap_max), daemon=True)
+                                       args=(rid, rounds, gap_min, gap_max, self.limit_dmg), daemon=True)
         self.thread.start()
 
-    def _run(self, rid, rounds, gap_min=0.0, gap_max=0.0):
+    def _run(self, rid, rounds, gap_min=0.0, gap_max=0.0, limit_dmg=False):
         try:
             botmod.MagicKnightBot._kill_stale_chrome()
             self.bot = botmod.MagicKnightBot(rid=rid, rounds=rounds, god=self.god,
-                                             gap_min=gap_min, gap_max=gap_max)
+                                             gap_min=gap_min, gap_max=gap_max,
+                                             limit_dmg=limit_dmg)
             self.bot.run()
         except Exception as e:
             self._log("[异常] %s" % e, "warn")
@@ -317,6 +350,7 @@ def cli_run(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument("--run", action="store_true")
     ap.add_argument("--god", action="store_true")
+    ap.add_argument("--limit-dmg", action="store_true", help="限伤模式")
     ap.add_argument("--rid", type=int, default=2561707)
     ap.add_argument("--rounds", type=int, default=0)
     ap.add_argument("--headless", action="store_true")
@@ -334,12 +368,13 @@ def cli_run(argv):
             pass
 
     botmod.add_log_sink(sink)
-    botmod.log("=== CLI 启动 rid=%s rounds=%s god=%s gap=%s~%s ==="
-               % (a.rid, a.rounds, a.god, a.gap_min, a.gap_max))
+    botmod.log("=== CLI 启动 rid=%s rounds=%s god=%s limit=%s gap=%s~%s ==="
+               % (a.rid, a.rounds, a.god, a.limit_dmg, a.gap_min, a.gap_max))
     botmod.MagicKnightBot._kill_stale_chrome()
     botmod.MagicKnightBot(rid=a.rid, rounds=a.rounds, god=a.god,
                           headless=a.headless,
-                          gap_min=a.gap_min, gap_max=a.gap_max).run()
+                          gap_min=a.gap_min, gap_max=a.gap_max,
+                          limit_dmg=a.limit_dmg).run()
 
 
 def cli_login():

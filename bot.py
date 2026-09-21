@@ -520,6 +520,83 @@ GOD_MODE_JS = r"""
 }
 """ % GOD_INTERVAL_MS
 
+# 限伤模式：每次受到的伤害固定为「总血量的 5%~10%」（随机），血量低于 20% 立刻回满。
+# ⚠️ 关键机制（源码实测）：
+#   setHP(target, opt, mode) 挂在**共享的 role 原型**上，由**攻击方**调用
+#   （敌人打玩家展开为 enemy.setHP(player)），所以必须包装原型并判断 target === 玩家。
+#   mode 省略时函数内部按阵营推断：this.group === target.group ? '+' : '-'。
+#   伤害调用不传 value（默认 0），真实伤害在函数内部按 ATK/hurtPercent 算 ——
+#   因此拦到伤害调用后直接塞一个 value（>0 会跳过内部 ATK 计算），即可精确控制伤害量。
+LIMIT_DAMAGE_JS = r"""
+(opt) => {
+  const o = opt || {};
+  const LO = 0.05, HI = 0.10, REFILL_BELOW = 0.20;
+  const S = window.__LIMIT_DMG = window.__LIMIT_DMG ||
+    {on: false, hits: 0, refills: 0, minRatio: 1, player: null, log: [], err: null};
+  if (o.on === false) { S.on = false; S.player = null; return 'off'; }
+  S.on = true;
+  let fc = null;
+  const w = n => { if (fc || !n) return;
+    for (const c of (n.components || [])) if (c.__classname__ === 'fight') { fc = c; return; }
+    for (const ch of (n.children || [])) w(ch); };
+  const sc = cc.director.getScene(); if (sc) w(sc);
+  if (!fc || !fc.player) return 'no player';
+  S.player = fc.player;
+  // ⚠️ setHP 由**攻击方**调用（敌人打玩家 = enemy.setHP(player)），而玩家/敌人/精英/Boss
+  //    可能来自**不同的类**（各自原型上都有一份 setHP）。所以扫描整个场景，
+  //    把每个「真正持有 setHP 的原型」都打上补丁（用 window.__LIMIT_PROTOS 记住已打的，避免重复）。
+  const seen = window.__LIMIT_PROTOS = window.__LIMIT_PROTOS || [];
+  let patched = 0;
+  const scan = n => {
+    if (!n) return;
+    for (const c of (n.components || [])) {
+      if (!c || typeof c.setHP !== 'function') continue;
+      let pr = Object.getPrototypeOf(c), d = 0;
+      while (pr && d < 6) {
+        if (Object.prototype.hasOwnProperty.call(pr, 'setHP')) break;
+        pr = Object.getPrototypeOf(pr); d++;
+      }
+      if (!pr || seen.indexOf(pr) >= 0) continue;
+      seen.push(pr);
+      const orig = pr.setHP;
+      pr.setHP = function (target, e, i) {
+        const st = window.__LIMIT_DMG;
+        const self = st && st.on ? st.player : null;
+        if (self && target === self && self.state && !self.state.lose
+            && self.data && self.data.default) {
+          let mode = i;
+          if (!mode) mode = (this.group === target.group) ? '+' : '-';
+          if (mode === '-') {
+            const max = self.data.default.HP;
+            if (max > 0) {
+              const dmg = max * (LO + Math.random() * (HI - LO));
+              st.hits++;
+              if (st.log.length < 60)
+                st.log.push({t: Date.now(), dmg: Math.round(dmg), hp0: Math.round(self.data.HP)});
+              const r = orig.call(this, target, Object.assign({}, e, {value: dmg}), '-');
+              const ratio = self.data.HP / max;
+              if (ratio < st.minRatio) st.minRatio = ratio;
+              if (ratio < REFILL_BELOW) {
+                orig.call(this, target, {value: max}, '+');   // 低于 20% 立刻回满
+                st.refills++;
+              }
+              return r;
+            }
+          }
+        }
+        return orig.apply(this, arguments);
+      };
+      patched++;
+    }
+    for (const ch of (n.children || [])) scan(ch);
+  };
+  scan(cc.director.getScene());
+  S.protos = seen.length;
+  S.playerCls = fc.player.__classname__ || '?';
+  return patched ? ('patched+' + patched) : 'on';
+}
+"""
+
 # 节点世界坐标 -> 页面 CSS 坐标
 JS_WORLD_TO_CSS = r"""
 (pos) => {
@@ -712,6 +789,11 @@ JS_SNAPSHOT = r"""
       try { o.inv = f.player.isInvincible ? f.player.isInvincible() : null; } catch(e) {}
       if (window.__GOD) o.god = {on: window.__GOD.on, calls: window.__GOD.calls,
                                  hpMin: window.__GOD.hpMin, died: window.__GOD.diedTicks};
+      if (window.__LIMIT_DMG) o.limit = {on: window.__LIMIT_DMG.on,
+                                         hits: window.__LIMIT_DMG.hits,
+                                         refills: window.__LIMIT_DMG.refills,
+                                         minRatio: window.__LIMIT_DMG.minRatio,
+                                         protos: window.__LIMIT_DMG.protos};
       o.skills = f.activeSkills ? f.activeSkills.length : null;
       o.stage = f.launchData ? f.launchData.stage : null;
       // 经验条进度(0-100) 与 待处理升级轮（诊断 12 级卡升级问题）
@@ -811,13 +893,14 @@ def log(*a):
 
 class MagicKnightBot:
     def __init__(self, rid=2561707, rounds=0, headless=False, no_move=False, god=False,
-                 gap_min=0.0, gap_max=0.0):
+                 gap_min=0.0, gap_max=0.0, limit_dmg=False):
         self.panel_url = ("https://www.douyu.com/pages/vibe-lab-act202608-game/home"
                           "?rid=%d&isAnchorSide=0" % rid)
         self.rounds = rounds
         self.headless = headless
         self.no_move = no_move
         self.god = god
+        self.limit_dmg = limit_dmg      # 限伤模式：伤害固定 5%~10% 总血量，<20% 回满
         self.gap_min = float(gap_min or 0)   # 两局之间随机等待下限（分钟）
         self.gap_max = float(gap_max or 0)   # 上限；<=0 表示不等待，立即开下一把
         self._stop = False            # GUI 停止按钮置 True，主循环各检查点退出
@@ -1260,10 +1343,18 @@ class MagicKnightBot:
             except Exception as e:
                 log("无敌注入失败:", str(e)[:80])
         self._god_injected = self.god
+        if self.limit_dmg:
+            try:
+                self.page.evaluate(LIMIT_DAMAGE_JS, {"on": True})
+                log("限伤模式已开启（每次受伤=总血量 5%~10%，低于 20% 立刻回满）")
+            except Exception as e:
+                log("限伤注入失败:", str(e)[:80])
+        self._limit_injected = self.limit_dmg
         if not self.no_move:
             try:
-                self.page.evaluate(MOVE_BOT_JS, {"god": bool(self.god)})
-                log("走位 bot 已注入（模式=%s）" % ("无敌猎杀·不躲避" if self.god else "常规躲避"))
+                self.page.evaluate(MOVE_BOT_JS, {"god": bool(self.god or self.limit_dmg)})
+                log("走位 bot 已注入（模式=%s）"
+                    % ("无敌猎杀·不躲避" if (self.god or self.limit_dmg) else "常规躲避"))
             except Exception as e:
                 log("注入 bot 失败:", e)
         t0 = time.time()
@@ -1275,16 +1366,30 @@ class MagicKnightBot:
             if self._stop:
                 end_reason = "user-stop"
                 break
-            # 运行中热切换无敌（GUI 按钮）：下个 tick 生效，避免跨线程调 Playwright
+            # 运行中热切换无敌/限伤（GUI 按钮）：下个 tick 生效，避免跨线程调 Playwright
             if self.god != getattr(self, "_god_injected", None):
                 self._god_injected = self.god
                 try:
                     self.page.evaluate(GOD_MODE_JS, {"god": bool(self.god)})
                     if not self.no_move:
-                        self.page.evaluate(MOVE_BOT_JS, {"god": bool(self.god)})
-                    log("模式切换 -> %s" % ("无敌猎杀·不躲避" if self.god else "常规躲避"))
+                        self.page.evaluate(MOVE_BOT_JS, {"god": bool(self.god or self.limit_dmg)})
+                    log("模式切换 -> %s" % ("无敌猎杀·不躲避" if self.god else
+                                          ("限伤·不躲避" if self.limit_dmg else "常规躲避")))
                 except Exception as e:
                     log("切换失败:", str(e)[:80])
+            if self.limit_dmg != getattr(self, "_limit_injected", None):
+                self._limit_injected = self.limit_dmg
+                try:
+                    self.page.evaluate(LIMIT_DAMAGE_JS, {"on": bool(self.limit_dmg)})
+                    log("限伤模式 -> %s" % ("开启" if self.limit_dmg else "关闭"))
+                except Exception as e:
+                    log("限伤切换失败:", str(e)[:80])
+            # 限伤：每 tick 重新注入以绑定当前战局的 player 对象（原型补丁只需打一次）
+            elif self.limit_dmg:
+                try:
+                    self.page.evaluate(LIMIT_DAMAGE_JS, {"on": True})
+                except Exception:
+                    pass
             time.sleep(1.0)
             try:
                 st = self.page.evaluate(JS_SNAPSHOT)
@@ -1359,12 +1464,16 @@ class MagicKnightBot:
                                                  int(str(hud["gold"]).replace(",", "")))
                 except Exception:
                     pass
-                log("  局内 分钟=%s 击杀=%s 金币=%s 敌人=%s 最近=%s Boss=%s(%s) 箱=%s 稀有=%s 距=%s 血=%s 无敌=%s 弹窗=%s" %
+                log("  局内 分钟=%s 击杀=%s 金币=%s 敌人=%s 最近=%s Boss=%s(%s) 箱=%s 稀有=%s 距=%s 血=%s 无敌=%s 限伤=%s 弹窗=%s" %
                     (hud.get("timer"), hud.get("kills"), hud.get("gold"),
                      st.get("enemies"), st.get("nearest"),
                      st.get("bosses"), st.get("bossD"), st.get("chest"),
                      st.get("rare"), st.get("nearestDrop"), st.get("hp"),
-                     st.get("inv"), st.get("popups")))
+                     st.get("inv"),
+                     (("%s次/回满%s/最低%s" % (st["limit"]["hits"], st["limit"]["refills"],
+                                          round(st["limit"]["minRatio"], 2)))
+                      if st.get("limit") and st["limit"].get("on") else "关"),
+                     st.get("popups")))
         else:
             end_reason = "timeout"
 
@@ -1571,9 +1680,12 @@ if __name__ == "__main__":
     ap.add_argument("--headless", action="store_true", help="无头模式")
     ap.add_argument("--no-move", action="store_true", help="只开局不走位")
     ap.add_argument("--god", action="store_true", help="无敌模式（setInvincible 常驻，真实免伤）")
+    ap.add_argument("--limit-dmg", action="store_true",
+                    help="限伤模式（每次受伤=总血量5%%~10%%，低于20%%立刻回满）")
     ap.add_argument("--gap-min", type=float, default=0.0, help="两局之间随机等待下限（分钟），0=不等待")
     ap.add_argument("--gap-max", type=float, default=0.0, help="两局之间随机等待上限（分钟），0=不等待")
     args = ap.parse_args()
     MagicKnightBot(rid=args.rid, rounds=args.rounds,
                    headless=args.headless, no_move=args.no_move,
-                   god=args.god, gap_min=args.gap_min, gap_max=args.gap_max).run()
+                   god=args.god, gap_min=args.gap_min, gap_max=args.gap_max,
+                   limit_dmg=args.limit_dmg).run()
