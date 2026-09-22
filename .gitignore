@@ -36,3 +36,7 @@ promo/
 .vscode/
 .idea/
 *.swp
+
+# 探针临时 profile（别再用 %TEMP% 这种写法，Git Bash 不展开）
+%TEMP%/
+*mk_notice_probe*/

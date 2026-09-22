@@ -597,6 +597,43 @@ LIMIT_DAMAGE_JS = r"""
 }
 """
 
+# 停服/活动公告浮层：它是**外层 H5 的 HTML 弹窗**（不是 Cocos 节点！），
+# 所以 popupParent 那套完全看不到它 —— 它会盖住画布，导致「开始游戏」点不动、卡住不开下一把。
+JS_NOTICE_INFO = r"""
+() => {
+  const c = document.querySelector('div[class*="index-module_container"]');
+  if (!c) return null;
+  const t = (c.innerText || '');
+  if (!/公告|停服|升级维护|亲爱的玩家/.test(t)) return null;
+  const b = c.querySelector('button[class*="index-module_close"]');
+  return {len: t.length, hasClose: !!b, head: t.slice(0, 60)};
+}
+"""
+
+JS_CLOSE_NOTICE = r"""
+() => {
+  // 类名带构建 hash，用子串匹配；先找公告容器内的关闭按钮
+  const c = document.querySelector('div[class*="index-module_container"]');
+  if (c) {
+    const b = c.querySelector('button[class*="index-module_close"]')
+           || [...c.querySelectorAll('button,div,span,i,a')].find(e => {
+                const t = (e.innerText || '').trim();
+                return t === '关闭' || /^[×✕✖]$/.test(t); });
+    if (b) { try { b.click(); } catch (e) {} return 'clicked'; }
+  }
+  // 兜底：任何文字为「关闭」/× 的小按钮
+  for (const b of document.querySelectorAll('button,div,span,i,a')) {
+    const t = (b.innerText || '').trim();
+    if (t !== '关闭' && !/^[×✕✖]$/.test(t)) continue;
+    const r = b.getBoundingClientRect();
+    if (r.width < 10 || r.height < 10 || r.width > 160) continue;
+    try { b.click(); } catch (e) {}
+    return 'fallback';
+  }
+  return 'none';
+}
+"""
+
 # 节点世界坐标 -> 页面 CSS 坐标
 JS_WORLD_TO_CSS = r"""
 (pos) => {
@@ -1002,6 +1039,25 @@ class MagicKnightBot:
         if "用户未登录" in self.panel_state.get("body", ""):
             raise RuntimeError("斗鱼未登录：请先运行 probe/login2.py 扫码登录")
         log("面板就绪")
+
+    def dismiss_notice(self):
+        """关掉外层 H5 的停服/活动公告浮层。
+
+        ⚠️ 它是 HTML 弹窗（`div[class*=index-module_container]` + `button[class*=index-module_close]`），
+        不是 Cocos 节点，所以 popupParent 那套逻辑看不到它；它会盖住画布让「开始游戏」点不动。
+        """
+        try:
+            info = self.page.evaluate(JS_NOTICE_INFO)
+            if not info:
+                return False
+            log("检测到公告弹窗（%s…），关闭它" % (info.get("head", "")[:28]))
+            r = self.page.evaluate(JS_CLOSE_NOTICE)
+            log("  关闭结果: %s" % r)
+            time.sleep(0.8)
+            return r != "none"
+        except Exception as e:
+            log("关闭公告失败:", str(e)[:80])
+            return False
 
     def click_start(self, wait=30):
         """等「开始游戏」按钮出现；返回 'ok'(免费点了) / ('cost', 单价) / 'nf'(无按钮)"""
@@ -1543,6 +1599,7 @@ class MagicKnightBot:
                 if self.rounds and idx >= self.rounds:
                     log("已完成 %d 局，退出" % self.rounds)
                     break
+                self.dismiss_notice()      # 公告浮层会盖住「开始游戏」，开下一把前先清掉
                 res = self.click_start()
                 if res == "ok":
                     fail = 0
@@ -1562,7 +1619,9 @@ class MagicKnightBot:
                         self.sh("coin_not_enough")
                         break
                 else:
-                    # 按钮未找到：战斗中接管 / 界面异常恢复 / 次数耗尽
+                    # 按钮未找到：公告浮层 / 战斗中接管 / 界面异常恢复 / 次数耗尽
+                    if self.dismiss_notice():
+                        continue                    # 关掉公告后立刻重试（不算失败）
                     if self.wait_fight(2):
                         log("检测到战斗进行中，接管")
                         idx += 1
